@@ -70,11 +70,11 @@ def _build_login_result(
 
 
 def _build_launch_kwargs(headless: bool) -> dict:
+    # 优先用 patchright 自带 chromium（PLAYWRIGHT_BROWSERS_PATH 指向 D:/AI/tools/patchright-browsers）；
+    # 不依赖系统 Chrome。仅当用户显式配置 LOCAL_CHROME_PATH 时才用本地浏览器。
     launch_kwargs = {"headless": headless}
     if LOCAL_CHROME_PATH:
         launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
-    else:
-        launch_kwargs["channel"] = "chrome"
     return launch_kwargs
 
 
@@ -881,6 +881,20 @@ class TencentBaseUploader(BaseVideoUploader):
 
     async def submit_publish(self, page: Page) -> None:
         is_draft = getattr(self, "is_draft", False)
+        is_manual = getattr(self, "is_manual", False)
+        if is_manual:
+            # 手动模式：标题/话题/描述/封面/合集已填好，脚本不点发表，
+            # 保持浏览器打开，让用户自行补充 tag/描述/选项后手动点「发表」。
+            tencent_logger.info(_msg("✋", "===== 手动模式：请在浏览器里补充话题/描述/选项，然后自己点「发表」 ====="))
+            tencent_logger.info(_msg("⏳", "脚本会在检测到发布成功后自动保存 cookie 并收尾（最长等待 10 分钟）"))
+            for _ in range(600):  # 10 分钟
+                await asyncio.sleep(1)
+                cur = page.url
+                if "/post/create" not in cur:
+                    tencent_logger.success(_msg("🥳", "检测到你已手动发表，页面已跳转，收尾"))
+                    return
+            tencent_logger.warning(_msg("😵", "等待 10 分钟未见发表跳转；浏览器保持现状，脚本收尾"))
+            return
         # 先等待并清理遮罩/弹窗,再等发表按钮出现
         for wait_round in range(60):
             await self._dismiss_switch_account_dialog(page)
@@ -947,6 +961,7 @@ class TencentVideo(TencentBaseUploader):
         account_file,
         category=None,
         is_draft=False,
+        is_manual=False,
         desc: str | None = None,
         thumbnail_path: str | None = None,
         thumbnail_landscape_path: str | None = None,
@@ -970,6 +985,7 @@ class TencentVideo(TencentBaseUploader):
         self.tags = tags or []
         self.category = category
         self.is_draft = is_draft
+        self.is_manual = is_manual
         self.desc = desc or ""
         self.thumbnail_path = thumbnail_path
         self.thumbnail_landscape_path = thumbnail_landscape_path

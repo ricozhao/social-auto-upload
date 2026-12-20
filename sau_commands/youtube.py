@@ -87,7 +87,9 @@ async def upload_youtube_video(request: YouTubeVideoUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
     )
-    app.set_publish_date(request.schedule)
+    # 只有显式指定发布时间且类支持该方法时才设置；否则跳过（YouTubeVideo 无 set_publish_date）
+    if request.schedule and hasattr(app, "set_publish_date"):
+        app.set_publish_date(request.schedule)
     await app.main()
     return account_file
 

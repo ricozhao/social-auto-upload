@@ -45,6 +45,7 @@ def register(platform_parsers):
     tencent_upload_video_parser.add_argument("--short-title", help="Optional WeChat Channels short title")
     tencent_upload_video_parser.add_argument("--category", help="Optional original content category")
     tencent_upload_video_parser.add_argument("--draft", action="store_true", help="Save as draft instead of publishing")
+    tencent_upload_video_parser.add_argument("--manual", action="store_true", help="Fill the form but do NOT click publish; leave the browser open for the user to review and submit manually")
     tencent_upload_video_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
     add_runtime_flags(tencent_upload_video_parser)
 
@@ -63,6 +64,7 @@ class TencentVideoUploadRequest:
     short_title: str | None = None
     category: str | None = None
     is_draft: bool = False
+    is_manual: bool = False
     publish_strategy: str = TENCENT_PUBLISH_STRATEGY_IMMEDIATE
     debug: bool = True
     headless: bool = True
@@ -98,6 +100,7 @@ async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
         account_file=str(account_file),
         category=request.category,
         is_draft=request.is_draft,
+        is_manual=request.is_manual,
         desc=request.description,
         thumbnail_path=str(request.thumbnail_file) if request.thumbnail_file else None,
         thumbnail_landscape_path=(
@@ -146,6 +149,7 @@ async def run(args):
             short_title=args.short_title,
             category=args.category,
             is_draft=args.draft,
+            is_manual=args.manual,
             publish_strategy=publish_strategy,
             debug=args.debug,
             headless=args.headless,

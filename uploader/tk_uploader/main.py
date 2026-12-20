@@ -2,7 +2,7 @@
 import re
 from datetime import datetime
 
-from playwright.async_api import Playwright, async_playwright
+from patchright.async_api import Playwright, async_playwright
 import os
 import asyncio
 from uploader.tk_uploader.tk_config import Tk_Locator
@@ -14,7 +14,7 @@ from conf import LOCAL_CHROME_HEADLESS
 
 async def cookie_auth(account_file):
     async with async_playwright() as playwright:
-        browser = await playwright.firefox.launch(headless=LOCAL_CHROME_HEADLESS)
+        browser = await playwright.chromium.launch(headless=LOCAL_CHROME_HEADLESS)
         context = await browser.new_context(storage_state=account_file)
         context = await set_init_script(context)
         # 创建一个新的页面
@@ -50,23 +50,28 @@ async def tiktok_setup(account_file, handle=False):
 
 async def get_tiktok_cookie(account_file):
     async with async_playwright() as playwright:
+        # 登录必须显形，轮询等待，不再用 page.pause() 依赖 Inspector
         options = {
-            'args': [
-                '--lang en-GB',
-            ],
-            'headless': LOCAL_CHROME_HEADLESS,  # Set headless option here
+            'args': ['--lang en-GB'],
+            'headless': False,
         }
-        # Make sure to run headed.
-        browser = await playwright.firefox.launch(**options)
-        # Setup context however you like.
-        context = await browser.new_context()  # Pass any options
+        browser = await playwright.chromium.launch(**options)
+        context = await browser.new_context()
         context = await set_init_script(context)
-        # Pause the page, and start recording manually.
         page = await context.new_page()
         await page.goto("https://www.tiktok.com/login?lang=en")
-        await page.pause()
-        # 点击调试器的继续，保存cookie
+        tiktok_logger.info('[+] 已打开 TikTok 登录页，请在浏览器窗口完成登录（最长等待 5 分钟）')
+        for _ in range(100):
+            await asyncio.sleep(3)
+            try:
+                url = page.url.lower()
+                if "tiktok.com" in url and "/login" not in url:
+                    tiktok_logger.success('[+] 检测到登录完成，保存 cookie')
+                    break
+            except Exception:
+                pass
         await context.storage_state(path=account_file)
+        await browser.close()
 
 
 class TiktokVideo(object):
@@ -142,7 +147,7 @@ class TiktokVideo(object):
         await file_chooser.set_files(self.file_path)
 
     async def upload(self, playwright: Playwright) -> None:
-        browser = await playwright.firefox.launch(headless=self.headless)
+        browser = await playwright.chromium.launch(headless=self.headless)
         context = await browser.new_context(storage_state=f"{self.account_file}")
         context = await set_init_script(context)
         page = await context.new_page()

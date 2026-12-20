@@ -120,7 +120,7 @@ async def cookie_auth(account_file):
             browser = await playwright.chromium.launch(**launch_kwargs)
             try:
                 context = await browser.new_context(storage_state=account_file)
-                context = await set_init_script(context)
+                # 2026-12-21: 禁用 stealth.min.js —— 与 patchright 双重 patch 导致抖音上传卡 0% 解析失败
                 page = await context.new_page()
                 await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
                 await page.wait_for_timeout(2500)  # 等页面稳定，避免瞬时跳转误判
@@ -279,7 +279,7 @@ async def douyin_cookie_gen(
             browser = await playwright.chromium.launch(headless=headless, channel="chromium")
             context = await browser.new_context()
             should_close_context = True
-        context = await set_init_script(context)
+        # 2026-12-21: 禁用 stealth.min.js —— 与 patchright 双重 patch 导致抖音上传卡 0% 解析失败
         qrcode_path = None
         result = _build_login_result(False, "failed", "抖音登录失败", account_file)
         try:
@@ -789,7 +789,25 @@ class DouYinVideo(DouYinBaseUploader):
             self.thumbnail_portrait_path = str(self.validate_image_file(self.thumbnail_portrait_path))
 
     async def handle_upload_error(self, page):
+        """上传失败重试：优先点页面「重新上传」按钮（失败态 input 常已失效），
+        找不到再回退到原 input set_input_files。"""
         douyin_logger.warning(_msg("😵", "视频上传摔了一跤，小人马上重新上传"))
+        # 抖音解析失败后卡片变成「上传失败」+「重新上传」按钮，此时原 input 已失效；
+        # 点「重新上传」会重置上传态并重新弹出 file input，再 set 才有效。
+        retry_btn = page.get_by_text("重新上传", exact=True).first
+        try:
+            if await retry_btn.count() and await retry_btn.is_visible():
+                await retry_btn.click(timeout=5000)
+                await asyncio.sleep(1)
+                # 重新上传后可能立即出现新的 file input
+                new_input = page.locator(
+                    "div.progress-div input[accept], div[class^='container'] input[accept]"
+                ).first
+                if await new_input.count():
+                    await new_input.set_input_files(self.file_path, timeout=10000)
+                    return
+        except Exception as exc:
+            douyin_logger.warning(_msg("😵", f"点「重新上传」失败，回退 set_input_files: {str(exc)[:60]}"))
         await page.locator('div.progress-div [class^="upload-btn-input"]').set_input_files(self.file_path)
 
     async def handle_auto_video_cover(self, page):
@@ -978,7 +996,7 @@ class DouYinVideo(DouYinBaseUploader):
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
         )
-        context = await set_init_script(context)
+        # 2026-12-21: 禁用 stealth.min.js —— 与 patchright 双重 patch 导致抖音上传卡 0% 解析失败
 
         page = await context.new_page()
         await page.goto("https://creator.douyin.com/creator-micro/content/upload", wait_until="domcontentloaded", timeout=90000)
@@ -1026,6 +1044,8 @@ class DouYinVideo(DouYinBaseUploader):
         await self.fill_title_and_description(page, self.title, self.desc, self.tags)
         douyin_logger.info(_msg("🏷️", f"小人一共贴了 {len(self.tags)} 个话题"))
 
+        upload_fail_count = 0
+        max_upload_retries = 5
         while True:
             try:
                 number = await page.locator('[class^="long-card"] div:has-text("重新上传")').count()
@@ -1035,8 +1055,17 @@ class DouYinVideo(DouYinBaseUploader):
                 douyin_logger.info(_msg("🏃", "小人正在努力上传视频"))
                 await asyncio.sleep(2)
                 if await page.locator('div.progress-div > div:has-text("上传失败")').count():
-                    douyin_logger.error(_msg("😵", "检测到上传失败，小人准备重试"))
+                    upload_fail_count += 1
+                    douyin_logger.error(_msg("😵", f"检测到上传失败（第 {upload_fail_count}/{max_upload_retries} 次）"))
+                    if upload_fail_count > max_upload_retries:
+                        raise RuntimeError(
+                            f"抖音上传连续失败 {upload_fail_count} 次（文件解析失败），"
+                            "请检查抖音端状态/网络后重试，或手动在浏览器中上传；脚本不会假装成功。"
+                        )
                     await self.handle_upload_error(page)
+                    await asyncio.sleep(3)
+            except RuntimeError:
+                raise
             except Exception:
                 douyin_logger.debug(_msg("🧍", "小人还在等视频上传完成"))
                 await asyncio.sleep(2)
@@ -1237,7 +1266,7 @@ class DouYinNote(DouYinBaseUploader):
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
         )
-        context = await set_init_script(context)
+        # 2026-12-21: 禁用 stealth.min.js —— 与 patchright 双重 patch 导致抖音上传卡 0% 解析失败
 
         upload_success = False
         try:

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 import re
+from pathlib import Path
 from datetime import datetime
 
-from playwright.async_api import Playwright, async_playwright
+from patchright.async_api import Playwright, async_playwright
 import os
 import asyncio
 
@@ -21,8 +22,9 @@ async def cookie_auth(account_file):
         # 创建一个新的页面
         page = await context.new_page()
         # 访问指定的 URL
-        await page.goto("https://www.tiktok.com/tiktokstudio/upload?lang=en")
-        await page.wait_for_load_state('networkidle')
+        await page.goto("https://www.tiktok.com/tiktokstudio/upload?lang=en", wait_until="domcontentloaded")
+        # TikTok 持续有后台请求，networkidle 永远等不到 → 只等 DOM 就绪 + 短暂缓冲
+        await page.wait_for_timeout(3000)
         try:
             # 选择所有的 select 元素
             select_elements = await page.query_selector_all('select')
@@ -50,24 +52,31 @@ async def tiktok_setup(account_file, handle=False):
 
 
 async def get_tiktok_cookie(account_file):
+    Path(account_file).parent.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as playwright:
+        # 登录必须显形，让用户自己完成 TikTok 登录（手机号/邮箱/验证码等）
         options = {
-            'args': [
-                '--lang en-GB',
-            ],
-            'headless': LOCAL_CHROME_HEADLESS,  # Set headless option here
+            'args': ['--lang en-GB'],
+            'headless': False,
         }
-        # Make sure to run headed.
         browser = await playwright.chromium.launch(**options)
-        # Setup context however you like.
-        context = await browser.new_context()  # Pass any options
+        context = await browser.new_context()
         context = await set_init_script(context)
-        # Pause the page, and start recording manually.
         page = await context.new_page()
         await page.goto("https://www.tiktok.com/login?lang=en")
-        await page.pause()
-        # 点击调试器的继续，保存cookie
+        tiktok_logger.info('[+] 已打开 TikTok 登录页，请在浏览器窗口完成登录（最长等待 5 分钟）')
+        # 轮询等待登录完成：离开登录页即视为成功，不再用 page.pause() 依赖 Inspector
+        for _ in range(100):
+            await asyncio.sleep(3)
+            try:
+                url = page.url.lower()
+                if "tiktok.com" in url and "/login" not in url:
+                    tiktok_logger.success('[+] 检测到登录完成，保存 cookie')
+                    break
+            except Exception:
+                pass
         await context.storage_state(path=account_file)
+        await browser.close()
 
 
 class TiktokVideo(object):
@@ -147,7 +156,11 @@ class TiktokVideo(object):
         await file_chooser.set_files(self.file_path)
 
     async def upload(self, playwright: Playwright) -> None:
-        browser = await playwright.chromium.launch(headless=self.headless, executable_path=self.local_executable_path)
+        # LOCAL_CHROME_PATH 为空时不能传 executable_path（空串→spawn "." ENOENT）
+        _launch_kwargs = {"headless": self.headless}
+        if self.local_executable_path:
+            _launch_kwargs["executable_path"] = self.local_executable_path
+        browser = await playwright.chromium.launch(**_launch_kwargs)
         context = await browser.new_context(storage_state=f"{self.account_file}")
         # context = await set_init_script(context)
         page = await context.new_page()
@@ -198,8 +211,21 @@ class TiktokVideo(object):
 
     async def add_title_tags(self, page):
 
-        editor_locator = self.locator_base.locator('div.public-DraftEditor-content')
-        await editor_locator.click()
+        # 先关闭 TikTok 内容审核提示弹窗（TUXModal-overlay），否则拦截编辑器点击
+        await self._dismiss_tux_modal(page)
+
+        # 上传后需等待编辑器渲染（诊断证实：page 级 locator + 8s 等待才能稳定找到）
+        await page.wait_for_timeout(6000)
+        editor_locator = page.locator('div.public-DraftEditor-content')
+        try:
+            await editor_locator.first.wait_for(state='visible', timeout=15000)
+        except Exception:
+            raise RuntimeError("TikTok 描述编辑器未渲染（div.public-DraftEditor-content 不可见）")
+        # 浮层会拦截 click，用 JS 直接聚焦 contenteditable 编辑器绕过遮挡
+        try:
+            await editor_locator.first.evaluate("el => el.focus()")
+        except Exception:
+            await editor_locator.first.click(force=True)
 
         await page.keyboard.press("End")
 
@@ -253,21 +279,55 @@ class TiktokVideo(object):
         await page.locator('[data-e2e="language-select"]').click()
         await page.locator('#creator-tools-selection-menu-header >> text=English (US)').click()
 
-    async def click_publish(self, page):
-        success_flag_div = 'div.common-modal-confirm-modal'
-        while True:
+    async def _dismiss_tux_modal(self, page):
+        """关闭 TikTok 内容审核提示浮层（TUXModal-overlay），否则拦截所有点击。"""
+        try:
+            # 先尝试点确认按钮（含自动内容检查弹窗的 Cancel/Turn on）
+            for label in ("Got it", "Continue", "Okay", "I understand", "Done", "Cancel", "Turn on", "确认", "知道了"):
+                btn = page.get_by_role("button", name=label, exact=True)
+                if await btn.count() > 0:
+                    try:
+                        await btn.first.click(timeout=1500)
+                        break
+                    except Exception:
+                        pass
+            # 兜底1：点弹窗右上角 X（aria-label=Close）
             try:
-                publish_button = self.locator_base.locator('div.button-group button').nth(0)
-                if await publish_button.count():
-                    await publish_button.click()
+                close = page.locator('[role="dialog"] button[aria-label="Close"], button[aria-label="Close"]')
+                if await close.count() > 0:
+                    await close.first.click(timeout=1500)
+            except Exception:
+                pass
+            # 兜底2：JS 移除浮层 DOM（TUXModal-overlay / floating-ui portal）
+            await page.evaluate("""() => {
+                document.querySelectorAll('.TUXModal-overlay, [data-tux-color-scheme], [data-floating-ui-portal]').forEach(e => e.remove());
+            }""")
+            await page.wait_for_timeout(500)
+        except Exception as e:
+            tiktok_logger.info(f"[+] 关闭浮层跳过: {str(e)[:80]}")
 
-                await page.wait_for_url("https://www.tiktok.com/tiktokstudio/content",  timeout=3000)
-                tiktok_logger.success("  [-] video published success")
-                break
+    async def click_publish(self, page):
+        for attempt in range(60):  # 最多 60 次 × 2s = 120s
+            try:
+                # 每次点击前先清掉所有拦截浮层（内容审核/自动检查弹窗）
+                await self._dismiss_tux_modal(page)
+                publish_button = page.locator('button[data-e2e="post_video_button"], div.button-group button').first
+                if await publish_button.count():
+                    await publish_button.click(force=True)
+                    tiktok_logger.info(f"  [-] Post clicked (attempt {attempt+1})")
+
+                # 宽松判定：URL 含 /content 即视为发布成功
+                if "/tiktokstudio/content" in page.url:
+                    tiktok_logger.success("  [-] video published success")
+                    return
+                await page.wait_for_timeout(1500)
+                if "/tiktokstudio/content" in page.url:
+                    tiktok_logger.success("  [-] video published success")
+                    return
             except Exception as e:
-                tiktok_logger.exception(f"  [-] Exception: {e}")
-                tiktok_logger.info("  [-] video publishing")
-                await asyncio.sleep(0.5)
+                tiktok_logger.info(f"  [-] publish attempt {attempt+1}: {str(e)[:100]}")
+            await asyncio.sleep(0.5)
+        raise RuntimeError("TikTok 发布超时（120s 内未跳转到 content 页）")
 
     async def get_last_video_id(self, page):
         await page.wait_for_selector('div[data-tt="components_PostTable_Container"]')

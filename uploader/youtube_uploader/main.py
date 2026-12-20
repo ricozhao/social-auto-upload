@@ -50,7 +50,7 @@ def _build_login_result(success, status, message, account_file, current_url=""):
 async def cookie_auth(account_file) -> bool:
     """登录态是否仍有效：带 cookie 打开 Studio，没被踢到 Google 登录页且进入了频道页即有效。"""
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=True, channel="chrome")
+        browser = await playwright.chromium.launch(headless=True)
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -60,7 +60,9 @@ async def cookie_auth(account_file) -> bool:
             url = page.url
             if "accounts.google.com" in url or "/signin" in url.lower():
                 return False
-            return "/channel/" in url
+            # 新版 Studio 登录后 URL 可能停在 studio.youtube.com/ 或 /dashboard，
+            # 不再强制含 /channel/；未被踢到登录页即视为有效。
+            return "studio.youtube.com" in url
         except Exception:
             return False
         finally:
@@ -71,7 +73,7 @@ async def youtube_cookie_gen(account_file, headless: bool = False):
     """交互式登录：开浏览器让用户登录 Google/YouTube，进入频道页后保存 storage_state。"""
     async with async_playwright() as playwright:
         # 登录必须显形，让用户输账号密码/二步验证
-        browser = await playwright.chromium.launch(headless=False, channel="chrome")
+        browser = await playwright.chromium.launch(headless=False)
         context = await browser.new_context()
         context = await set_init_script(context)
         page = await context.new_page()
@@ -199,7 +201,7 @@ class YouTubeVideo(BaseVideoUploader):
 
     async def upload(self, playwright: Playwright) -> None:
         browser = await playwright.chromium.launch(
-            headless=self.headless, channel="chrome",
+            headless=self.headless,
             proxy={"server": YT_PROXY} if YT_PROXY else None,
         )
         context = await browser.new_context(storage_state=self.account_file)
@@ -208,16 +210,25 @@ class YouTubeVideo(BaseVideoUploader):
         page.set_default_timeout(60000)
 
         youtube_logger.info(_msg("🎬", f"开始上传: {Path(self.file_path).name}"))
-        await page.goto(UPLOAD_URL, wait_until="domcontentloaded")
-        await page.wait_for_timeout(3000)
+        # 新版：www.youtube.com/upload 会重定向到内容管理页（无 file input），
+        # 必须走 Studio 首页「Upload videos」按钮触发文件选择器。
+        await page.goto(STUDIO_URL, wait_until="domcontentloaded")
+        await page.wait_for_timeout(4000)
         if "accounts.google.com" in page.url or "signin" in page.url.lower():
             await browser.close()
             raise RuntimeError("YouTube 登录态失效，请重新执行 login")
 
-        # 1) 选择视频文件
-        file_input = page.locator('input[type="file"]').first
-        await file_input.wait_for(state="attached", timeout=60000)
-        await file_input.set_input_files(self.file_path)
+        # 1) 选择视频文件：用 filechooser 捕获「Upload videos」按钮触发的选择器
+        try:
+            async with page.expect_file_chooser(timeout=30000) as fc_info:
+                await page.get_by_role("button", name="Upload videos").first.click()
+            file_chooser = await fc_info.value
+            await file_chooser.set_files(self.file_path)
+        except Exception:
+            # 兜底：若页面上已有 file input（旧版布局），直接 set_input_files
+            file_input = page.locator('input[type="file"]').first
+            await file_input.wait_for(state="attached", timeout=60000)
+            await file_input.set_input_files(self.file_path)
 
         # 2) 等详情对话框
         await page.locator("#title-textarea").wait_for(state="visible", timeout=120000)
@@ -310,14 +321,33 @@ class YouTubeVideo(BaseVideoUploader):
             youtube_logger.warning(_msg("🤔", "未找到发布按钮，可能上传未到可发布进度；请在窗口里手动发布"))
         else:
             await page.wait_for_timeout(4000)
+            # 只从「发布成功」对话框内取链接，避免抓到页面推荐区别人的视频
             video_url = ""
             try:
-                link = page.locator("a[href*='youtu.be'], a[href*='watch?v=']").first
-                if await link.count():
-                    video_url = await link.get_attribute("href") or ""
+                dlg = page.locator("ytcp-upload-size-exceeded-dialog, ytcp-video-upload-progress, [role='dialog']")
+                for sel in (
+                    "a[href*='youtu.be']",
+                    "a[href*='watch?v=']",
+                    "[id*='video-id']",
+                    "yt-formatted-string:has-text('youtu.be')",
+                ):
+                    loc = dlg.last.locator(sel) if await dlg.count() else page.locator(sel)
+                    if await loc.count():
+                        href = await loc.first.get_attribute("href")
+                        if href and ("youtu.be" in href or "watch?v=" in href):
+                            video_url = href
+                            break
+                        txt = await loc.first.inner_text()
+                        if "youtu.be" in txt:
+                            import re as _re
+                            m = _re.search(r"youtu\.be/[\w-]+", txt)
+                            if m:
+                                video_url = m.group(0)
+                                break
             except Exception:
                 pass
             await _click_if_present(page, "ytcp-button:has-text('Close'), ytcp-button:has-text('关闭'), #close-button", 8000)
+            # 不再误报别人的链接；无确切链接时只报发布完成
             youtube_logger.success(_msg("🥳", f"发布完成（{self.visibility}）{(' ' + video_url) if video_url else ''}"))
 
         # 刷新 cookie

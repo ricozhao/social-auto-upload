@@ -262,8 +262,18 @@ async def xiaohongshu_cookie_gen(
         try:
             page = await context.new_page()
             await page.goto(_build_xhs_creator_url("/login"))
-            qrcode_info = await _save_xhs_qrcode(page, account_file, qrcode_callback=qrcode_callback)
-            qrcode_path = Path(qrcode_info["image_path"])
+            try:
+                qrcode_info = await _save_xhs_qrcode(page, account_file, qrcode_callback=qrcode_callback)
+                qrcode_path = Path(qrcode_info["image_path"])
+            except Exception as qr_exc:
+                # 小红书登录页 DOM 会变（二维码 img hidden / src 空），自动抓取失败不应中断登录。
+                # 有头模式：用户可直接在弹出的浏览器窗口看到二维码并扫码。
+                if not headless:
+                    xiaohongshu_logger.info(_msg("🖼️", f"自动抓取二维码失败({qr_exc})，请在弹出的浏览器窗口直接扫码"))
+                else:
+                    raise RuntimeError(
+                        f"无头模式抓不到二维码({qr_exc})，请改用 --headed 在浏览器窗口扫码"
+                    ) from qr_exc
             xiaohongshu_logger.info(_msg("🧍", "请扫码，小人正在耐心等待登录完成"))
 
             for _ in range(max_checks):
